@@ -7,7 +7,6 @@ package native
 #cgo CFLAGS: -I${SRCDIR}/../../../third_party/esp-serial-flasher/port
 #cgo CFLAGS: -I${SRCDIR}/../../../third_party/esp-serial-flasher/private_include
 #cgo CFLAGS: -I${SRCDIR}/../../../platform
-#include <stdlib.h>
 #include "esf_bridge.h"
 */
 import "C"
@@ -17,6 +16,7 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/md5"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -29,12 +29,18 @@ import (
 
 const flashBlockSize = 16384
 const deflateBlockSize = 16384
+const ramBlockSize = 0x1800
 const readBlockSize = 4096
+const deflateFinishTimeoutPerMB = 40000
 
 type Backend struct{}
 
 type session struct {
-	ptr *C.esf_session_t
+	initialized bool
+}
+
+func (s *session) loader() *C.esp_loader_t {
+	return C.esf_loader()
 }
 
 func New() Backend {
@@ -47,9 +53,10 @@ func (Backend) ChipInfo(ctx context.Context, opts flasher.Options) (flasher.Chip
 		return flasher.ChipInfo{}, err
 	}
 	defer s.close()
+	loader := s.loader()
 
 	var cInfo C.esf_chip_info_t
-	if err := check(C.esf_chip_info(s.ptr, &cInfo)); err != nil {
+	if err := check(C.esf_chip_info(loader, &cInfo)); err != nil {
 		return flasher.ChipInfo{}, err
 	}
 
@@ -95,6 +102,7 @@ func (Backend) ReadFlash(ctx context.Context, opts flasher.Options, address, siz
 		return err
 	}
 	defer s.close()
+	loader := s.loader()
 
 	out, err := os.Create(outputPath)
 	if err != nil {
@@ -114,7 +122,7 @@ func (Backend) ReadFlash(ctx context.Context, opts flasher.Options, address, siz
 			return err
 		}
 		chunk := minU32(uint32(len(buf)), remaining)
-		if err := check(C.esf_flash_read(s.ptr, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.uint32_t(current), C.uint32_t(chunk))); err != nil {
+		if err := checkLoader(C.esp_loader_flash_read(loader, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.uint32_t(current), C.uint32_t(chunk))); err != nil {
 			return err
 		}
 		if _, err := out.Write(buf[:chunk]); err != nil {
@@ -146,8 +154,9 @@ func (Backend) EraseFlash(ctx context.Context, opts flasher.Options) error {
 		return err
 	}
 	defer s.close()
+	loader := s.loader()
 	report(opts, flasher.ProgressEvent{Message: "Erasing entire flash..."})
-	if err := check(C.esf_flash_erase(s.ptr)); err != nil {
+	if err := checkLoader(C.esp_loader_flash_erase(loader)); err != nil {
 		return err
 	}
 	report(opts, flasher.ProgressEvent{Message: "Erase flash: done"})
@@ -160,8 +169,9 @@ func (Backend) EraseRegion(ctx context.Context, opts flasher.Options, address, s
 		return err
 	}
 	defer s.close()
+	loader := s.loader()
 	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Erasing %d bytes at 0x%x...", size, address)})
-	if err := check(C.esf_flash_erase_region(s.ptr, C.uint32_t(address), C.uint32_t(size))); err != nil {
+	if err := checkLoader(C.esp_loader_flash_erase_region(loader, C.uint32_t(address), C.uint32_t(size))); err != nil {
 		return err
 	}
 	report(opts, flasher.ProgressEvent{Message: "Erase region: done"})
@@ -183,7 +193,7 @@ func (Backend) LoadRAM(ctx context.Context, opts flasher.Options, path string) e
 		return fmt.Errorf("%s is empty", path)
 	}
 	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Loading %s into RAM...", path)})
-	if err := check(C.esf_load_ram(s.ptr, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.uint32_t(len(data)))); err != nil {
+	if err := s.loadRAMImage(ctx, opts, data); err != nil {
 		return err
 	}
 	report(opts, flasher.ProgressEvent{Message: "Load RAM: done"})
@@ -196,10 +206,9 @@ func (Backend) Reset(ctx context.Context, opts flasher.Options) error {
 		return err
 	}
 	defer s.close()
+	loader := s.loader()
 	report(opts, flasher.ProgressEvent{Message: "Resetting target..."})
-	if err := check(C.esf_session_reset(s.ptr)); err != nil {
-		return err
-	}
+	C.esp_loader_reset_target(loader)
 	report(opts, flasher.ProgressEvent{Message: "Reset: done"})
 	return nil
 }
@@ -210,10 +219,11 @@ func (Backend) ReadRegister(ctx context.Context, opts flasher.Options, address u
 		return 0, err
 	}
 	defer s.close()
+	loader := s.loader()
 
 	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Reading register 0x%x...", address)})
 	var value C.uint32_t
-	if err := check(C.esf_read_register(s.ptr, C.uint32_t(address), &value)); err != nil {
+	if err := checkLoader(C.esp_loader_read_register(loader, C.uint32_t(address), &value)); err != nil {
 		return 0, err
 	}
 	return uint32(value), nil
@@ -225,8 +235,9 @@ func (Backend) WriteRegister(ctx context.Context, opts flasher.Options, address,
 		return err
 	}
 	defer s.close()
+	loader := s.loader()
 	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Writing 0x%x to register 0x%x...", value, address)})
-	if err := check(C.esf_write_register(s.ptr, C.uint32_t(address), C.uint32_t(value))); err != nil {
+	if err := checkLoader(C.esp_loader_write_register(loader, C.uint32_t(address), C.uint32_t(value))); err != nil {
 		return err
 	}
 	report(opts, flasher.ProgressEvent{Message: "Write register: done"})
@@ -254,15 +265,28 @@ func newConnectedSession(ctx context.Context, opts flasher.Options) (*session, e
 			Message: fmt.Sprintf("Changing baud to %d after connect...", afterBaud),
 		})
 	}
-	if err := check(C.esf_session_connect(
-		s.ptr,
-		C.bool(!opts.NoStub),
-		C.uint32_t(afterBaud),
-		C.uint32_t(opts.TimeoutMillis),
-		C.int32_t(opts.ConnectAttempts),
-	)); err != nil {
+	loader := s.loader()
+	var args C.esp_loader_connect_args_t
+	args.sync_timeout = C.uint32_t(opts.TimeoutMillis)
+	args.trials = C.int32_t(opts.ConnectAttempts)
+
+	var connectErr C.esp_loader_error_t
+	if opts.NoStub {
+		connectErr = C.esp_loader_connect(loader, &args)
+	} else {
+		connectErr = C.esp_loader_connect_with_stub(loader, &args)
+	}
+	if err := checkLoader(connectErr); err != nil {
 		s.close()
 		return nil, err
+	}
+
+	if afterBaud != 0 && C.esp_loader_get_target(loader) != C.ESP8266_CHIP {
+		errCode := C.esp_loader_change_transmission_rate(loader, C.uint32_t(afterBaud))
+		if errCode != C.ESP_LOADER_SUCCESS && errCode != C.ESP_LOADER_ERROR_UNSUPPORTED_FUNC {
+			s.close()
+			return nil, checkLoader(errCode)
+		}
 	}
 	report(opts, flasher.ProgressEvent{Message: "Connected"})
 	return s, nil
@@ -273,23 +297,28 @@ func newSession(ctx context.Context, opts flasher.Options) (*session, error) {
 		return nil, err
 	}
 
-	device := C.CString(opts.Port)
-	defer C.free(unsafe.Pointer(device))
-
-	var ptr *C.esf_session_t
 	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Opening %s...", opts.Port)})
-	if err := check(C.esf_session_new(device, C.uint32_t(opts.Baud), C.int(resetMode(opts.ResetMode)), &ptr)); err != nil {
+	device := append([]byte(opts.Port), 0)
+	if len(device) == 1 {
+		return nil, fmt.Errorf("port is required")
+	}
+	s := &session{}
+	if err := check(C.esf_loader_init((*C.char)(unsafe.Pointer(&device[0])), C.uint32_t(opts.Baud), C.int(resetMode(opts.ResetMode)))); err != nil {
+		s.close()
 		return nil, err
 	}
-	return &session{ptr: ptr}, nil
+	s.initialized = true
+	return s, nil
 }
 
 func (s *session) close() {
-	if s == nil || s.ptr == nil {
+	if s == nil {
 		return
 	}
-	C.esf_session_free(s.ptr)
-	s.ptr = nil
+	if s.initialized {
+		C.esf_loader_deinit()
+		s.initialized = false
+	}
 }
 
 func (s *session) writeImage(ctx context.Context, opts flasher.Options, image flasher.Image) error {
@@ -297,6 +326,108 @@ func (s *session) writeImage(ctx context.Context, opts flasher.Options, image fl
 		return s.writeImageCompressed(ctx, opts, image)
 	}
 	return s.writeImageUncompressed(ctx, opts, image)
+}
+
+func (s *session) loadRAMImage(ctx context.Context, opts flasher.Options, image []byte) error {
+	header, err := s.parseRAMHeader(image)
+	if err != nil {
+		return err
+	}
+
+	cursor := header.offset
+	for seg := 0; seg < header.segments; seg++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		segment, nextCursor, err := parseRAMSegment(image, cursor, seg)
+		if err != nil {
+			return err
+		}
+		cursor = nextCursor
+		if len(segment.data) == 0 {
+			continue
+		}
+		if err := s.loadRAMSegment(ctx, opts, segment, seg); err != nil {
+			return err
+		}
+	}
+
+	var cfg C.esp_loader_mem_cfg_t
+	if err := checkLoader(C.esp_loader_mem_finish(s.loader(), &cfg, C.uint32_t(header.entrypoint))); err != nil {
+		return err
+	}
+	return nil
+}
+
+type ramHeader struct {
+	segments   int
+	entrypoint uint32
+	offset     int
+}
+
+type ramSegment struct {
+	address uint32
+	data    []byte
+}
+
+func (s *session) parseRAMHeader(image []byte) (ramHeader, error) {
+	if len(image) < 8 {
+		return ramHeader{}, fmt.Errorf("RAM image is too small")
+	}
+
+	header := ramHeader{
+		segments:   int(image[1]),
+		entrypoint: binary.LittleEndian.Uint32(image[4:8]),
+		offset:     0x18,
+	}
+	if C.esp_loader_get_target(s.loader()) == C.ESP8266_CHIP {
+		header.offset = 0x8
+	}
+	if len(image) < header.offset {
+		return ramHeader{}, fmt.Errorf("RAM image is too small for target header")
+	}
+	return header, nil
+}
+
+func parseRAMSegment(image []byte, cursor int, segmentIndex int) (ramSegment, int, error) {
+	if len(image)-cursor < 8 {
+		return ramSegment{}, 0, fmt.Errorf("RAM image segment %d header is truncated", segmentIndex)
+	}
+
+	address := binary.LittleEndian.Uint32(image[cursor : cursor+4])
+	size := binary.LittleEndian.Uint32(image[cursor+4 : cursor+8])
+	cursor += 8
+
+	if uint64(size) > uint64(len(image)-cursor) {
+		return ramSegment{}, 0, fmt.Errorf("RAM image segment %d is truncated", segmentIndex)
+	}
+	nextCursor := cursor + int(size)
+	return ramSegment{address: address, data: image[cursor:nextCursor]}, nextCursor, nil
+}
+
+func (s *session) loadRAMSegment(ctx context.Context, opts flasher.Options, segment ramSegment, segmentIndex int) error {
+	var cfg C.esp_loader_mem_cfg_t
+	cfg.offset = C.uint32_t(segment.address)
+	cfg.size = C.uint32_t(len(segment.data))
+	cfg.block_size = C.uint32_t(ramBlockSize)
+	if err := checkLoader(C.esp_loader_mem_start(s.loader(), &cfg)); err != nil {
+		return err
+	}
+
+	operation := fmt.Sprintf("Load RAM segment %d", segmentIndex+1)
+	return writeChunks(ctx, opts, operation, uint64(len(segment.data)), uint64(len(segment.data)), ramBlockSize,
+		func(offset, chunk uint64) error {
+			if err := checkLoader(C.esp_loader_mem_write(
+				s.loader(),
+				&cfg,
+				unsafe.Pointer(&segment.data[int(offset)]),
+				C.uint32_t(chunk),
+			)); err != nil {
+				return err
+			}
+			return nil
+		},
+		nil)
 }
 
 func (s *session) writeImageCompressed(ctx context.Context, opts flasher.Options, image flasher.Image) error {
@@ -315,7 +446,10 @@ func (s *session) writeImageCompressed(ctx context.Context, opts flasher.Options
 		Message: fmt.Sprintf("Compressing %s (%d bytes)...", image.Path, len(data)),
 	})
 	var compressed bytes.Buffer
-	zw := zlib.NewWriter(&compressed)
+	zw, err := zlib.NewWriterLevel(&compressed, zlib.BestCompression)
+	if err != nil {
+		return fmt.Errorf("create compressor for %s: %w", image.Path, err)
+	}
 	if _, err := zw.Write(data); err != nil {
 		zw.Close()
 		return fmt.Errorf("compress %s: %w", image.Path, err)
@@ -325,78 +459,63 @@ func (s *session) writeImageCompressed(ctx context.Context, opts flasher.Options
 	}
 
 	compressedData := compressed.Bytes()
+	if uint64(len(compressedData)) > uint64(^uint32(0)) {
+		return fmt.Errorf("%s compressed data is too large", image.Path)
+	}
 	report(opts, flasher.ProgressEvent{
 		Message: fmt.Sprintf("Compressed %d bytes to %d bytes (%.1f%%).", len(data), len(compressedData), compressionRatio(len(compressedData), len(data))),
 	})
 	report(opts, flasher.ProgressEvent{
 		Message: fmt.Sprintf("Erasing flash for %s at 0x%x (%d bytes uncompressed)...", image.Path, image.Address, len(data)),
 	})
-	if err := check(C.esf_flash_deflate_start(
-		s.ptr,
-		C.uint32_t(image.Address),
-		C.uint32_t(len(data)),
-		C.uint32_t(len(compressedData)),
-		C.uint32_t(deflateBlockSize),
-	)); err != nil {
+	var cfg C.esp_loader_flash_deflate_cfg_t
+	cfg.offset = C.uint32_t(image.Address)
+	cfg.image_size = C.uint32_t(len(data))
+	cfg.compressed_size = C.uint32_t(len(compressedData))
+	cfg.block_size = C.uint32_t(deflateBlockSize)
+	loader := s.loader()
+	if err := checkLoader(C.esp_loader_flash_deflate_start(loader, &cfg)); err != nil {
 		return err
 	}
 
 	report(opts, flasher.ProgressEvent{
 		Message: fmt.Sprintf("Writing compressed %s at 0x%x...", image.Path, image.Address),
 	})
-
-	start := time.Now()
 	total := uint64(len(data))
 	compressedTotal := uint64(len(compressedData))
-	var sent uint64
-	for sent < compressedTotal {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		chunk := minU64(uint64(deflateBlockSize), compressedTotal-sent)
-		if err := check(C.esf_flash_deflate_write(
-			s.ptr,
-			unsafe.Pointer(&compressedData[sent]),
-			C.uint32_t(chunk),
-		)); err != nil {
-			return err
-		}
-		sent += chunk
-		current := (sent * total) / compressedTotal
-		if current < total {
-			report(opts, flasher.ProgressEvent{
-				Operation: "Write flash",
-				Current:   current,
-				Total:     total,
-				RateKbit:  kbitRate(current, start),
-			})
-		}
+	if err := writeChunks(ctx, opts, "Write flash", compressedTotal, total, deflateBlockSize,
+		func(offset, chunk uint64) error {
+			return checkLoader(C.esp_loader_flash_deflate_write(
+				loader,
+				&cfg,
+				unsafe.Pointer(&compressedData[int(offset)]),
+				C.uint32_t(chunk),
+			))
+		},
+		func(sent uint64) uint64 {
+			return (sent * total) / compressedTotal
+		}); err != nil {
+		return err
 	}
 
 	report(opts, flasher.ProgressEvent{Message: "Finishing compressed write..."})
-	if err := check(C.esf_flash_deflate_finish(s.ptr)); err != nil {
+	if err := check(C.esf_flash_deflate_finish_with_timeout(loader, C.uint32_t(timeoutPerMB(uint64(len(data)), deflateFinishTimeoutPerMB)))); err != nil {
 		return err
 	}
-	report(opts, flasher.ProgressEvent{
-		Operation: "Write flash",
-		Current:   total,
-		Total:     total,
-		RateKbit:  kbitRate(total, start),
-		Done:      true,
-	})
 
 	report(opts, flasher.ProgressEvent{Message: "Verifying flash MD5..."})
 	sum := md5.Sum(data)
 	md5Hex := make([]byte, hex.EncodedLen(len(sum)))
 	hex.Encode(md5Hex, sum[:])
-	if err := check(C.esf_flash_verify_md5(
-		s.ptr,
+	if err := checkLoader(C.esp_loader_flash_verify_known_md5(
+		loader,
 		C.uint32_t(image.Address),
 		C.uint32_t(len(data)),
 		(*C.uint8_t)(unsafe.Pointer(&md5Hex[0])),
 	)); err != nil {
 		return err
 	}
+	report(opts, flasher.ProgressEvent{Message: "Flash verified."})
 
 	return nil
 }
@@ -422,55 +541,82 @@ func (s *session) writeImageUncompressed(ctx context.Context, opts flasher.Optio
 	report(opts, flasher.ProgressEvent{
 		Message: fmt.Sprintf("Erasing flash for %s at 0x%x (%d bytes)...", image.Path, image.Address, stat.Size()),
 	})
-	if err := check(C.esf_flash_start(s.ptr, C.uint32_t(image.Address), C.uint32_t(stat.Size()), C.uint32_t(flashBlockSize), C.bool(false))); err != nil {
+	var cfg C.esp_loader_flash_cfg_t
+	cfg.offset = C.uint32_t(image.Address)
+	cfg.image_size = C.uint32_t(stat.Size())
+	cfg.block_size = C.uint32_t(flashBlockSize)
+	cfg.skip_verify = C.bool(false)
+	loader := s.loader()
+	if err := checkLoader(C.esp_loader_flash_start(loader, &cfg)); err != nil {
 		return err
 	}
 
-	report(opts, flasher.ProgressEvent{
-		Message: fmt.Sprintf("Writing %s at 0x%x...", image.Path, image.Address),
-	})
+	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Writing %s at 0x%x...", image.Path, image.Address)})
 	buf := make([]byte, flashBlockSize)
-	written := uint64(0)
 	total := uint64(stat.Size())
+	if err := writeChunks(ctx, opts, "Write flash", total, total, flashBlockSize,
+		func(_ uint64, chunk uint64) error {
+			if _, err := io.ReadFull(file, buf[:int(chunk)]); err != nil {
+				return fmt.Errorf("read %s: %w", image.Path, err)
+			}
+			return checkLoader(C.esp_loader_flash_write(loader, &cfg, unsafe.Pointer(&buf[0]), C.uint32_t(chunk)))
+		},
+		nil); err != nil {
+		return err
+	}
+
+	report(opts, flasher.ProgressEvent{Message: "Verifying flash MD5..."})
+	if err := checkLoader(C.esp_loader_flash_finish(loader, &cfg)); err != nil {
+		return err
+	}
+	report(opts, flasher.ProgressEvent{Message: "Flash verified."})
+	return nil
+}
+
+func writeChunks(
+	ctx context.Context,
+	opts flasher.Options,
+	operation string,
+	wireTotal uint64,
+	progressTotal uint64,
+	chunkSize uint64,
+	write func(offset, chunk uint64) error,
+	progressCurrent func(wireWritten uint64) uint64,
+) error {
+	if progressCurrent == nil {
+		progressCurrent = func(wireWritten uint64) uint64 {
+			return wireWritten
+		}
+	}
+
 	start := time.Now()
-	for {
+	var written uint64
+	for written < wireTotal {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, readErr := file.Read(buf)
-		if n > 0 {
-			if err := check(C.esf_flash_write(s.ptr, unsafe.Pointer(&buf[0]), C.uint32_t(n))); err != nil {
-				return err
-			}
-			written += uint64(n)
-			if written < total {
-				report(opts, flasher.ProgressEvent{
-					Operation: "Write flash",
-					Current:   written,
-					Total:     total,
-					RateKbit:  kbitRate(written, start),
-				})
-			}
+		chunk := minU64(chunkSize, wireTotal-written)
+		if err := write(written, chunk); err != nil {
+			return err
 		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return fmt.Errorf("read %s: %w", image.Path, readErr)
+		written += chunk
+		current := progressCurrent(written)
+		if current < progressTotal {
+			report(opts, flasher.ProgressEvent{
+				Operation: operation,
+				Current:   current,
+				Total:     progressTotal,
+				RateKbit:  kbitRate(current, start),
+			})
 		}
 	}
-
 	report(opts, flasher.ProgressEvent{
-		Operation: "Write flash",
-		Current:   total,
-		Total:     total,
-		RateKbit:  kbitRate(total, start),
+		Operation: operation,
+		Current:   progressTotal,
+		Total:     progressTotal,
+		RateKbit:  kbitRate(progressTotal, start),
 		Done:      true,
 	})
-	report(opts, flasher.ProgressEvent{Message: "Verifying flash..."})
-	if err := check(C.esf_flash_finish(s.ptr)); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -509,6 +655,17 @@ func kbitRate(bytes uint64, start time.Time) float64 {
 		return 0
 	}
 	return (float64(bytes) * 8) / 1000 / elapsed
+}
+
+func timeoutPerMB(bytes uint64, timeoutMillisPerMB uint64) uint32 {
+	timeout := (bytes * timeoutMillisPerMB) / (1024 * 1024)
+	if timeout < 1000 {
+		timeout = 1000
+	}
+	if timeout > uint64(^uint32(0)) {
+		return ^uint32(0)
+	}
+	return uint32(timeout)
 }
 
 func compressionRatio(compressed, original int) float64 {
@@ -551,5 +708,38 @@ func check(code C.int) error {
 	if code == C.ESF_BRIDGE_OK {
 		return nil
 	}
-	return fmt.Errorf("esp-serial-flasher error %d", int(code))
+	return fmt.Errorf("esp-serial-flasher error %s (%d)", errorName(code), int(code))
+}
+
+func checkLoader(code C.esp_loader_error_t) error {
+	return check(C.int(code))
+}
+
+func errorName(code C.int) string {
+	switch code {
+	case C.ESF_BRIDGE_ERR_ALLOC:
+		return "BRIDGE_ALLOC"
+	case C.ESF_BRIDGE_ERR_PARAM:
+		return "BRIDGE_PARAM"
+	case C.ESP_LOADER_ERROR_FAIL:
+		return "FAIL"
+	case C.ESP_LOADER_ERROR_TIMEOUT:
+		return "TIMEOUT"
+	case C.ESP_LOADER_ERROR_IMAGE_SIZE:
+		return "IMAGE_SIZE"
+	case C.ESP_LOADER_ERROR_INVALID_MD5:
+		return "INVALID_MD5"
+	case C.ESP_LOADER_ERROR_INVALID_PARAM:
+		return "INVALID_PARAM"
+	case C.ESP_LOADER_ERROR_INVALID_TARGET:
+		return "INVALID_TARGET"
+	case C.ESP_LOADER_ERROR_UNSUPPORTED_CHIP:
+		return "UNSUPPORTED_CHIP"
+	case C.ESP_LOADER_ERROR_UNSUPPORTED_FUNC:
+		return "UNSUPPORTED_FUNC"
+	case C.ESP_LOADER_ERROR_INVALID_RESPONSE:
+		return "INVALID_RESPONSE"
+	default:
+		return "UNKNOWN"
+	}
 }

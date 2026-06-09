@@ -32,6 +32,7 @@ typedef struct {
 } esflash_port_t;
 
 extern const esp_loader_port_ops_t esflash_port_ops;
+const esp_loader_port_ops_t *esflash_port_ops_get(void);
 
 #ifdef __cplusplus
 }

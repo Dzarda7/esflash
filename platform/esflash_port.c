@@ -144,7 +144,11 @@ static void port_delay_ms(esp_loader_port_t *port, uint32_t ms)
 static esp_loader_error_t port_change_rate(esp_loader_port_t *port, uint32_t rate)
 {
     esflash_port_t *p = container_of(port, esflash_port_t, port);
-    return serial_set_baud(p->_serial, rate) == 0 ? ESP_LOADER_SUCCESS : ESP_LOADER_ERROR_FAIL;
+    if (serial_set_baud(p->_serial, rate) != 0) {
+        return ESP_LOADER_ERROR_FAIL;
+    }
+    p->baudrate = rate;
+    return ESP_LOADER_SUCCESS;
 }
 
 static void port_reset_target(esp_loader_port_t *port)
@@ -220,3 +224,8 @@ const esp_loader_port_ops_t esflash_port_ops = {
     .sdio_read = NULL,
     .sdio_card_init = NULL,
 };
+
+const esp_loader_port_ops_t *esflash_port_ops_get(void)
+{
+    return &esflash_port_ops;
+}

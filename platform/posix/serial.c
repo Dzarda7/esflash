@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,11 @@ struct serial {
     int fd;
     unsigned baud;
 };
+
+static struct serial static_serial = {
+    .fd = -1,
+};
+static bool static_serial_in_use;
 
 struct baud_entry {
     unsigned baud;
@@ -133,14 +139,15 @@ int serial_open(struct serial **out, const char *path)
         return -err;
     }
 
-    struct serial *s = calloc(1, sizeof(*s));
-    if (s == NULL) {
+    if (static_serial_in_use) {
         close(fd);
-        return -ENOMEM;
+        return -EBUSY;
     }
 
-    s->fd = fd;
-    *out = s;
+    static_serial.fd = fd;
+    static_serial.baud = 0;
+    static_serial_in_use = true;
+    *out = &static_serial;
     return 0;
 }
 
@@ -152,7 +159,11 @@ void serial_close(struct serial *s)
     if (s->fd >= 0) {
         close(s->fd);
     }
-    free(s);
+    s->fd = -1;
+    s->baud = 0;
+    if (s == &static_serial) {
+        static_serial_in_use = false;
+    }
 }
 
 int serial_set_baud(struct serial *s, unsigned baud)
