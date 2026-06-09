@@ -36,7 +36,8 @@ const deflateFinishTimeoutPerMB = 40000
 type Backend struct{}
 
 type session struct {
-	initialized bool
+	initialized     bool
+	transportHandle uintptr
 }
 
 func (s *session) loader() *C.esp_loader_t {
@@ -298,15 +299,30 @@ func newSession(ctx context.Context, opts flasher.Options) (*session, error) {
 	}
 
 	report(opts, flasher.ProgressEvent{Message: fmt.Sprintf("Opening %s...", opts.Port)})
-	device := append([]byte(opts.Port), 0)
-	if len(device) == 1 {
+	if opts.Port == "" {
 		return nil, fmt.Errorf("port is required")
 	}
+
 	s := &session{}
-	if err := check(C.esf_loader_init((*C.char)(unsafe.Pointer(&device[0])), C.uint32_t(opts.Baud), C.int(resetMode(opts.ResetMode)))); err != nil {
-		s.close()
-		return nil, err
+
+	if isRFC2217Port(opts.Port) {
+		transport, err := newRFC2217Transport(ctx, opts.Port)
+		if err != nil {
+			return nil, err
+		}
+		s.transportHandle = registerGoTransport(transport)
+		if err := check(C.esf_loader_init_go(C.uintptr_t(s.transportHandle), C.uint32_t(opts.Baud), C.int(resetMode(opts.ResetMode)))); err != nil {
+			s.close()
+			return nil, err
+		}
+	} else {
+		device := append([]byte(opts.Port), 0)
+		if err := check(C.esf_loader_init((*C.char)(unsafe.Pointer(&device[0])), C.uint32_t(opts.Baud), C.int(resetMode(opts.ResetMode)))); err != nil {
+			s.close()
+			return nil, err
+		}
 	}
+
 	s.initialized = true
 	return s, nil
 }
@@ -318,6 +334,10 @@ func (s *session) close() {
 	if s.initialized {
 		C.esf_loader_deinit()
 		s.initialized = false
+	}
+	if s.transportHandle != 0 {
+		unregisterGoTransport(s.transportHandle)
+		s.transportHandle = 0
 	}
 }
 

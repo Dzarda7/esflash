@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "esflash_port.h"
+#include "go_port.h"
 #include "protocol.h"
 
 #define ESF_DEVICE_PATH_MAX 1024
@@ -11,6 +12,7 @@ static esp_loader_t s_loader;
 static esflash_port_t s_port;
 static char s_device[ESF_DEVICE_PATH_MAX];
 static bool s_initialized;
+static esf_go_port_t s_go_port;
 
 int esf_loader_init(const char *device, uint32_t baud, int reset_mode)
 {
@@ -50,6 +52,39 @@ int esf_loader_init(const char *device, uint32_t baud, int reset_mode)
     return ESF_BRIDGE_OK;
 }
 
+int esf_loader_init_go(uintptr_t handle, uint32_t baud, int reset_mode)
+{
+    if (handle == 0 || baud == 0) {
+        return ESF_BRIDGE_ERR_PARAM;
+    }
+
+    if (s_initialized) {
+        esp_loader_deinit(&s_loader);
+        s_initialized = false;
+    }
+
+    esflash_reset_mode_t mode = ESFLASH_RESET_DTR_RTS;
+    if (reset_mode == 1) {
+        mode = ESFLASH_RESET_NONE;
+    } else if (reset_mode != 0) {
+        return ESF_BRIDGE_ERR_PARAM;
+    }
+
+    memset(&s_loader, 0, sizeof(s_loader));
+    memset(&s_port, 0, sizeof(s_port));
+    memset(s_device, 0, sizeof(s_device));
+    memset(&s_go_port, 0, sizeof(s_go_port));
+    esf_go_port_init(&s_go_port, handle, baud, mode);
+
+    esp_loader_error_t err = esp_loader_init_serial(&s_loader, &s_go_port.port);
+    if (err != ESP_LOADER_SUCCESS) {
+        memset(&s_go_port, 0, sizeof(s_go_port));
+        return err;
+    }
+    s_initialized = true;
+    return ESF_BRIDGE_OK;
+}
+
 void esf_loader_deinit(void)
 {
     if (!s_initialized) {
@@ -59,6 +94,7 @@ void esf_loader_deinit(void)
     s_initialized = false;
     memset(&s_loader, 0, sizeof(s_loader));
     memset(&s_port, 0, sizeof(s_port));
+    memset(&s_go_port, 0, sizeof(s_go_port));
     memset(s_device, 0, sizeof(s_device));
 }
 

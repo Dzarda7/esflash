@@ -30,6 +30,7 @@ typedef struct {
 } esf_chip_info_t;
 
 int esf_loader_init(const char *device, uint32_t baud, int reset_mode);
+int esf_loader_init_go(uintptr_t handle, uint32_t baud, int reset_mode);
 void esf_loader_deinit(void);
 esp_loader_t *esf_loader(void);
 

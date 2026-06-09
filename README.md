@@ -31,6 +31,7 @@ ESP32-C3, ESP32-C5, ESP32-C6, ESP32-H2, ESP32-P4, and ESP32-C61.
 
 - Linux: `/dev/ttyUSB*`, `/dev/ttyACM*`, and similar serial devices.
 - macOS: `/dev/cu.*` serial devices.
+- RFC2217: `rfc2217://host:port` remote serial bridges.
 
 Windows support is planned, but not implemented yet.
 
@@ -92,6 +93,14 @@ build/linux-amd64/bin/esflash --port /dev/ttyACM0 read-flash 0x10000 0x100000 ap
 build/linux-amd64/bin/esflash --port /dev/ttyUSB0 erase-region 0x10000 0x10000
 build/linux-amd64/bin/esflash --port /dev/ttyUSB0 erase-flash
 build/linux-amd64/bin/esflash --port /dev/ttyUSB0 reset
+```
+
+Use an RFC2217 remote serial bridge:
+
+```bash
+build/linux-amd64/bin/esflash --port rfc2217://192.168.1.50:4000 chip-info
+build/linux-amd64/bin/esflash --port rfc2217://192.168.1.50:4000 --baud 921600 write-flash \
+  0x10000 app.bin
 ```
 
 ## Commands
@@ -192,6 +201,18 @@ build/darwin-arm64/bin/esflash --port /dev/cu.usbmodem101 chip-info
 
 Common USB-UART adapters usually appear as `/dev/cu.usbserial*`. Native USB
 serial devices often appear as `/dev/cu.usbmodem*`.
+
+## RFC2217
+
+RFC2217 ports are implemented in Go on top of `net.Conn`, while the C bridge
+only forwards `esp-serial-flasher` port callbacks to Go. This keeps the remote
+serial transport independent from POSIX serial APIs and does not add extra
+dynamic library dependencies to static Linux builds.
+
+Use the URL form `rfc2217://host:port`. The transport supports Telnet escaping,
+baud-rate changes, and DTR/RTS reset control. USB Serial JTAG auto-detection is
+not available through RFC2217, so remote bridges use the regular DTR/RTS reset
+sequence.
 
 ## Architecture
 
