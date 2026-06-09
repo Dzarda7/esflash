@@ -1,0 +1,185 @@
+name: build-test-release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - v*
+    branches:
+      - main
+      - master
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: test ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            goarm: ''
+            cc: clang
+            ar: llvm-ar
+          - name: macos-arm64
+            runner: macos-latest
+            goos: darwin
+            goarch: arm64
+            goarm: ''
+            cc: clang
+            ar: ar
+          - name: macos-amd64
+            runner: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            goarm: ''
+            cc: clang
+            ar: ar
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: true
+
+      - name: install linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm cmake
+
+      - name: install macos dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake
+
+      - name: test
+        run: make test GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CC=${{ matrix.cc }} AR=${{ matrix.ar }}
+
+  dist:
+    name: dist ${{ matrix.name }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            goarm: ''
+            cc: clang
+            ar: llvm-ar
+          - name: linux-aarch64
+            runner: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            goarm: ''
+            cc: aarch64-linux-gnu-gcc
+            ar: aarch64-linux-gnu-ar
+          - name: linux-armv7
+            runner: ubuntu-latest
+            goos: linux
+            goarch: arm
+            goarm: '7'
+            cc: arm-linux-gnueabihf-gcc
+            ar: arm-linux-gnueabihf-ar
+          - name: macos-arm64
+            runner: macos-latest
+            goos: darwin
+            goarch: arm64
+            goarm: ''
+            cc: clang
+            ar: ar
+          - name: macos-amd64
+            runner: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            goarm: ''
+            cc: clang
+            ar: ar
+          # esptool also ships windows-amd64. esflash will add this once
+          # platform/win serial support exists.
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: true
+
+      - name: install linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm cmake gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+
+      - name: install macos dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake
+
+      - name: build
+        run: make build GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CC=${{ matrix.cc }} AR=${{ matrix.ar }}
+
+      - name: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pkg
+          target="${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.goarch }}" = "arm" ]; then
+            target="${{ matrix.goos }}-armv${{ matrix.goarm }}"
+          fi
+          cp "build/${target}/bin/esflash" dist/pkg/
+          cp README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/esflash-${{ matrix.name }}.tar.gz" .
+
+      - name: verify
+        run: |
+          target="${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.goarch }}" = "arm" ]; then
+            target="${{ matrix.goos }}-armv${{ matrix.goarm }}"
+          fi
+          file "build/${target}/bin/esflash"
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.goarch }}" != "amd64" ]; then
+            exit 0
+          fi
+          "build/${target}/bin/esflash" --help
+
+      - name: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: esflash-${{ matrix.name }}
+          path: dist/esflash-${{ matrix.name }}.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    name: release
+    needs: dist
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: create draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          fail_on_unmatched_files: true
+          files: artifacts/**/*.tar.gz
