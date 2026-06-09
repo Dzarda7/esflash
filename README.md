@@ -50,6 +50,19 @@ make build
 
 The binary is written to `build/<goos>-<goarch>/bin/esflash`.
 
+Default Linux builds are dynamically linked against the system C runtime. For
+portable Linux release binaries, use the optional musl static build mode:
+
+```bash
+make build STATIC=1 CC=musl-gcc
+```
+
+For cross builds, use the matching musl compiler, for example:
+
+```bash
+make build STATIC=1 GOOS=linux GOARCH=arm64 CC=aarch64-linux-musl-gcc AR=aarch64-linux-musl-ar
+```
+
 ## Quick Start
 
 ```bash
@@ -215,6 +228,15 @@ make build GOOS=linux GOARCH=arm GOARM=7 CC=arm-linux-gnueabihf-gcc AR=arm-linux
 Cross-compiling to macOS from Linux requires a Darwin-capable toolchain such as
 osxcross. Native macOS builds can use Apple's `clang`.
 
+Static Linux builds are optional and require a musl toolchain:
+
+```bash
+make build STATIC=1 CC=x86_64-linux-musl-gcc
+```
+
+`STATIC=1` is Linux-only. macOS always links Apple system libraries and
+frameworks dynamically.
+
 ## Release Targets
 
 The GitHub Actions workflow builds the same supported OS/architecture set as
@@ -224,6 +246,9 @@ backend exists:
 - `linux-amd64`
 - `linux-aarch64`
 - `linux-armv7`
+- `linux-amd64-static`
+- `linux-aarch64-static`
+- `linux-armv7-static`
 - `macos-amd64`
 - `macos-arm64`
 

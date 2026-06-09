@@ -3,6 +3,14 @@ GOARCH ?= $(shell go env GOARCH)
 GOARM ?=
 CC ?= cc
 AR ?= ar
+GO_TAGS ?= netgo osusergo
+GO_LDFLAGS ?=
+
+ifeq ($(STATIC),1)
+ifeq ($(GOOS),linux)
+GO_LDFLAGS += -linkmode external -extldflags "-static -no-pie"
+endif
+endif
 
 ifeq ($(GOARCH),arm)
 TARGET := $(GOOS)-armv$(GOARM)
@@ -23,12 +31,12 @@ build: c-archive platform-archive
 	mkdir -p "$(BIN_DIR)"
 	CGO_ENABLED=1 GOOS="$(GOOS)" GOARCH="$(GOARCH)" GOARM="$(GOARM)" CC="$(CC)" \
 		CGO_LDFLAGS="-L$(LIB_DIR) -lesflash_platform -lflasher" \
-		go build -o "$(BIN_DIR)/esflash" ./cmd/esflash
+		go build -tags "$(GO_TAGS)" -ldflags '$(GO_LDFLAGS)' -o "$(BIN_DIR)/esflash" ./cmd/esflash
 
 test: c-archive platform-archive
 	CGO_ENABLED=1 GOOS="$(GOOS)" GOARCH="$(GOARCH)" GOARM="$(GOARM)" CC="$(CC)" \
 		CGO_LDFLAGS="-L$(LIB_DIR) -lesflash_platform -lflasher" \
-		go test ./...
+		go test -tags "$(GO_TAGS)" -ldflags '$(GO_LDFLAGS)' ./...
 
 c-archive: check-supported
 	mkdir -p "$(LIB_DIR)"
@@ -56,4 +64,15 @@ check-supported:
 	@if [ "$(GOOS)" != "linux" ] && [ "$(GOOS)" != "darwin" ]; then \
 		echo "Only linux and darwin builds are implemented right now; requested GOOS=$(GOOS)"; \
 		exit 1; \
+	fi
+	@if [ "$(STATIC)" = "1" ] && [ "$(GOOS)" != "linux" ]; then \
+		echo "STATIC=1 is only implemented for Linux; requested GOOS=$(GOOS)"; \
+		exit 1; \
+	fi
+	@if [ "$(STATIC)" = "1" ] && [ "$(GOOS)" = "linux" ]; then \
+		triple="$$("$(CC)" -dumpmachine 2>/dev/null || true)"; \
+		case "$(CC) $$triple" in \
+			*musl*) ;; \
+			*) echo "STATIC=1 on Linux requires a musl toolchain, for example CC=musl-gcc or CC=x86_64-linux-musl-gcc"; exit 1 ;; \
+		esac; \
 	fi

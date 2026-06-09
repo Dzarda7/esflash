@@ -81,6 +81,7 @@ jobs:
             goarm: ''
             cc: clang
             ar: llvm-ar
+            static: '0'
           - name: linux-aarch64
             runner: ubuntu-latest
             goos: linux
@@ -88,6 +89,7 @@ jobs:
             goarm: ''
             cc: aarch64-linux-gnu-gcc
             ar: aarch64-linux-gnu-ar
+            static: '0'
           - name: linux-armv7
             runner: ubuntu-latest
             goos: linux
@@ -95,6 +97,37 @@ jobs:
             goarm: '7'
             cc: arm-linux-gnueabihf-gcc
             ar: arm-linux-gnueabihf-ar
+            static: '0'
+          - name: linux-amd64-static
+            runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            goarm: ''
+            cc: x86_64-linux-musl-gcc
+            ar: x86_64-linux-musl-ar
+            static: '1'
+            toolchain: x86_64-linux-musl-cross
+            toolchain_url: https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/x86_64-linux-musl-cross.tgz
+          - name: linux-aarch64-static
+            runner: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            goarm: ''
+            cc: aarch64-linux-musl-gcc
+            ar: aarch64-linux-musl-ar
+            static: '1'
+            toolchain: aarch64-linux-musl-cross
+            toolchain_url: https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/aarch64-linux-musl-cross.tgz
+          - name: linux-armv7-static
+            runner: ubuntu-latest
+            goos: linux
+            goarch: arm
+            goarm: '7'
+            cc: arm-linux-musleabihf-gcc
+            ar: arm-linux-musleabihf-ar
+            static: '1'
+            toolchain: arm-linux-musleabihf-cross
+            toolchain_url: https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/arm-linux-musleabihf-cross.tgz
           - name: macos-arm64
             runner: macos-latest
             goos: darwin
@@ -102,6 +135,7 @@ jobs:
             goarm: ''
             cc: clang
             ar: ar
+            static: '0'
           - name: macos-amd64
             runner: macos-15-intel
             goos: darwin
@@ -109,6 +143,7 @@ jobs:
             goarm: ''
             cc: clang
             ar: ar
+            static: '0'
           # esptool also ships windows-amd64. esflash will add this once
           # platform/win serial support exists.
 
@@ -126,14 +161,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm cmake gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+          sudo apt-get install -y clang llvm cmake curl gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+
+      - name: cache musl toolchain
+        if: matrix.static == '1'
+        uses: actions/cache@v5
+        with:
+          path: toolchains/${{ matrix.toolchain }}
+          key: toolchain-${{ matrix.toolchain }}-v0.0.1
+
+      - name: install musl toolchain
+        if: matrix.static == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "toolchains/${{ matrix.toolchain }}"
+          if [ ! -x "toolchains/${{ matrix.toolchain }}/bin/${{ matrix.cc }}" ]; then
+            curl -fsSL "${{ matrix.toolchain_url }}" | tar -xzf - -C "toolchains/${{ matrix.toolchain }}" --strip-components=1
+          fi
+          echo "$PWD/toolchains/${{ matrix.toolchain }}/bin" >> "$GITHUB_PATH"
 
       - name: install macos dependencies
         if: runner.os == 'macOS'
         run: brew install cmake
 
       - name: build
-        run: make build GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CC=${{ matrix.cc }} AR=${{ matrix.ar }}
+        run: make build STATIC=${{ matrix.static }} GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} CC=${{ matrix.cc }} AR=${{ matrix.ar }}
 
       - name: package
         shell: bash
@@ -155,6 +208,17 @@ jobs:
             target="${{ matrix.goos }}-armv${{ matrix.goarm }}"
           fi
           file "build/${target}/bin/esflash"
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.static }}" = "1" ]; then
+            if ! ldd "build/${target}/bin/esflash" 2>&1 | grep -q "not a dynamic executable"; then
+              ldd "build/${target}/bin/esflash" || true
+              echo "Expected static Linux binary"
+              exit 1
+            fi
+            if [ "${{ matrix.goarch }}" = "amd64" ]; then
+              "build/${target}/bin/esflash" --help
+            fi
+            exit 0
+          fi
           if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.goarch }}" != "amd64" ]; then
             exit 0
           fi
